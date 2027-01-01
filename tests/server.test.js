@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+if (!process.env.DATABASE_URL) process.env.PGLITE_DIR = join(mkdtempSync(join(tmpdir(), 'blm-')), 'db');
+const srv = await import('../lib/server.js');
+const { getDb } = await import('../lib/db.js');
+const { addDays, wib, weekday } = await import('../lib/util.js');
+const bad = (p, status) => assert.rejects(p, (e) => (e.status === status ? true : (console.error(e), false)));
+
+test('alur lengkap lewat server dan basis data', async () => {
+  assert.equal((await srv.state()).setup, true);
+  const own = await srv.setup({ name: 'Pemilik', email: 'P@contoh.id', password: 'rahasia123' });
+  await bad(srv.setup({ name: 'Lain', email: 'l@contoh.id', password: 'rahasia123' }), 403);
+  const go = (a, p, t = own) => srv.call(t, a, p).then((r) => r.result);
+  const tutor = await go('tutor.simpan', { name: 'Rani', phone: '081200000001', programIds: ['prog-nasional'], rate: 1000000, cutValue: 50000 });
+  const paket = await go('paket.simpan', { programId: 'prog-nasional', name: 'Reguler', sessions: 8, duration: 60, price: 400000 });
+  const reg = (name, phone) => go('siswa.simpan', { name, grade: 3, guardian: { name: 'Wali ' + name, phone }, consent: true, packageId: paket, existing: true });
+  const a = await reg('Aisyah', '081300000001'), b = await reg('Bagas', '081300000002');
+  let st = await srv.state(own); assert.equal(st.data.invoices.length, 2); assert.equal(st.data.honors.length, 1);
+  const enr = (s) => st.data.enrollments.find((e) => e.studentId === s).id;
+  // dua permintaan bersamaan untuk jam yang sama: hanya satu yang boleh berhasil
+  const wd = weekday(addDays(wib(Date.now()).date, 2)), both = await Promise.allSettled([a, b].map((s) => go('jadwal.buat', { enrollmentId: enr(s), tutorId: tutor, weekday: wd, start: '15:00' })));
+  assert.equal(both.filter((x) => x.status === 'fulfilled').length, 1);
+  await go('akun.buat', { role: 'wali', refId: st.data.students.find((s) => s.id === a).guardianId, password: 'sandiawal' });
+  await go('akun.buat', { role: 'tutor', refId: tutor, password: 'sandiawal' });
+  const inv = st.data.invoices.find((i) => i.studentId === a), png = Buffer.from('halo').toString('base64');
+  await go('bayar.catat', { invoiceId: inv.id, amount: 100000, method: 'transfer', date: wib(Date.now()).date, proof: { name: 'b.png', type: 'image/png', data: png } });
+  await go('materi.simpan', { programId: 'prog-nasional', title: 'Pecahan', topic: 'Matematika', grade: 3, file: { name: 'a.pdf', type: 'application/pdf', data: png } });
+  st = await srv.state(own);
+  const proof = st.data.payments[0].proofId, mat = st.data.materials[0].fileId;
+  assert.equal(Buffer.from((await srv.getFile(own, proof)).data).toString(), 'halo');
+  assert.ok(!JSON.stringify(st).includes('scrypt$'));
+  const wali = await srv.login('0813-0000-0001', 'sandiawal', '1');
+  assert.deepEqual((await srv.state(wali)).data, {}); await bad(srv.getFile(wali, mat), 403);
+  await bad(srv.changePassword(wali, 'salah', 'sandibaru1'), 400); await srv.changePassword(wali, 'sandiawal', 'sandibaru1');
+  const w = await srv.state(wali); assert.deepEqual(w.data.students.map((s) => s.name), ['Aisyah']); assert.equal(w.data.payments[0].proofId, undefined);
+  await srv.getFile(wali, mat); await bad(srv.getFile(wali, proof), 404); await bad(srv.call(wali, 'bayar.catat', {}), 403); await bad(srv.auditLog(wali), 403); await bad(srv.backup(wali), 403);
+  const tt = await srv.login('081200000001', 'sandiawal', '1'); await srv.changePassword(tt, 'sandiawal', 'sandibaru2');
+  assert.equal((await srv.state(tt)).data.invoices, undefined); await bad(srv.getFile(tt, proof), 404); await bad(srv.call(tt, 'tagihan.batal', { id: inv.id }), 403);
+  assert.ok((await srv.auditLog(own)).length >= 3); assert.ok(!JSON.stringify(await srv.backup(own)).includes('scrypt$'));
+  // honor, reset sandi, dan pembatasan percobaan masuk
+  const uid = st.data.users.find((u) => u.role === 'wali').id; await go('akun.sandi', { id: uid, password: 'sandibaru3' }); assert.equal((await srv.state(wali)).user, null);
+  for (let i = 0; i < 8; i++) await bad(srv.login('p@contoh.id', 'x', '2'), 401);
+  await bad(srv.login('p@contoh.id', 'rahasia123', '2'), 429);
+  await bad(srv.state('palsu').then((r) => { if (!r.user) throw Object.assign(new Error('x'), { status: 401 }); }), 401);
+  await srv.logout(own); assert.equal((await srv.state(own)).user, null);
+  const n = await (await getDb()).query('select count(*)::int n from invoices'); assert.equal(n[0].n, 2);
+  setTimeout(() => process.exit(0), 200).unref();
+});

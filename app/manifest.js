@@ -1,0 +1,1 @@
+export default function manifest() { return { name: 'Bloomora Academy', short_name: 'Bloomora', lang: 'id', start_url: '/', display: 'standalone', background_color: '#ffffff', theme_color: '#1b2d47', icons: [192, 512].map((s) => ({ src: `/icon-${s}.png`, sizes: `${s}x${s}`, type: 'image/png' })) }; }
